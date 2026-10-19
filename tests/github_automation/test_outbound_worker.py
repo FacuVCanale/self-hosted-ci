@@ -1241,6 +1241,64 @@ class OutboundWorkerTests(unittest.TestCase):
         self.assertEqual("completed", result["status"])
         self.assertEqual(publisher.concluded, [])
 
+    def test_revocation_during_monitor_releases_queue_without_github_cancel(self):
+        now = datetime(2026, 8, 27, 12, tzinfo=timezone.utc)
+
+        class Resolver:
+            def resolve(self, repository, pr):
+                return ResolvedApprovalTarget(
+                    "123", repository, pr, "a" * 40, "main",
+                    f"{repository}/.github/workflows/ci-jit-pilot-child.yml@refs/heads/main",
+                    "b" * 40, "c" * 40,
+                )
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = LocalApprovalStore(
+                root / "approvals.sqlite3",
+                GateStore(root / "gate.sqlite3", clock=lambda: now),
+                Resolver(), PilotWorkRequestBuilder("d" * 64), clock=lambda: now,
+            )
+            old = source.approve("example-owner/example-repo", 42)
+            state = WorkerState(root / "worker.sqlite3")
+            broker, github = Broker(), GitHub()
+            original_observe, original_jobs = github.observe_exact_job, github.jobs
+            original_run = github.run
+            next_approval = []
+
+            def observe(run_id, label):
+                github.label = label
+                return original_observe(run_id, label)
+
+            def run(run_id):
+                if not next_approval:
+                    return {"id": run_id, "status": "queued", "conclusion": None}
+                return original_run(run_id)
+
+            def jobs(run_id):
+                value = original_jobs(run_id)
+                if not next_approval:
+                    source.revoke("example-owner/example-repo", 42)
+                    next_approval.append(source.approve("example-owner/example-repo", 43))
+                    value["jobs"][0].update(status="queued", conclusion=None)
+                return value
+
+            github.observe_exact_job, github.run, github.jobs = observe, run, jobs
+            worker = PilotWorker(state, source, broker, github, Signer())
+            result = worker.run_once()
+            self.assertEqual(
+                {"status": "failed", "reason": "the local approval was revoked"}, result
+            )
+            self.assertEqual([], github.cancelled)
+            self.assertEqual(1, len([c for c in broker.calls if c[0] == "recover"]))
+            self.assertEqual("revoked", source.status(pr_number=42)[0]["state"])
+            self.assertEqual("failed", state.db.execute(
+                "SELECT state FROM requests WHERE id=?", (old["request_id"],)
+            ).fetchone()[0])
+            self.assertEqual("completed", worker.run_once()["status"])
+            self.assertEqual("completed", source.status(pr_number=43)[0]["state"])
+            self.assertEqual([], github.cancelled)
+
     def test_revoked_durable_approval_reconciles_without_crash_loop(self):
         now = datetime(2026, 8, 27, 12, tzinfo=timezone.utc)
 
@@ -1317,7 +1375,7 @@ class OutboundWorkerTests(unittest.TestCase):
             result = worker.run_once()
 
             self.assertEqual(
-                {"status": "failed", "reason": "LocalApprovalError"}, result
+                {"status": "failed", "reason": "the local approval was revoked"}, result
             )
             self.assertEqual(
                 [("recover", allocation_id)],

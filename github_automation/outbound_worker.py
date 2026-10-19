@@ -28,7 +28,7 @@ from .coordinator import (
 from .crypto import spki_fingerprint
 from .github import ObservedWorkflowJob
 from .jit_pilot import JitPilotError, JitPilotPackageV1, PilotTerminalMonitor
-from .local_approval import LocalApprovalError
+from .local_approval import LocalApprovalError, LocalApprovalRevokedError
 from .pilot_checks import GateCheckError, PilotCheckPublisher
 from .worker_authority import WorkerAuthorityError, WorkerTransportError
 from .runner_jit import (
@@ -1253,7 +1253,10 @@ class PilotWorker(_AssignmentWorker):
                 progress,
                 progress.get("failure_reason") or "pre-dispatch-failure",
             )
-        reason = self._supersession_reason(key, request)
+        try:
+            reason = self._supersession_reason(key, request)
+        except LocalApprovalRevokedError as exc:
+            return self._terminal_reconcile(key, request, progress, str(exc))
         if reason is not None:
             return self._complete_superseded(key, request, reason)
         try:
@@ -1513,6 +1516,10 @@ class PilotWorker(_AssignmentWorker):
                     raise
             self.state.delivered(key)
             return result
+        except LocalApprovalRevokedError as exc:
+            return self._terminal_reconcile(
+                key, request, self.state.progress(key), str(exc)
+            )
         except (WorkerError, RunnerJitError, GateCheckError, OSError):
             raise
         except Exception as exc:

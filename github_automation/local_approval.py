@@ -30,6 +30,12 @@ class LocalApprovalError(RuntimeError):
     pass
 
 
+class LocalApprovalRevokedError(LocalApprovalError):
+    """The operator withdrew ownership of an exact local assignment."""
+
+    pass
+
+
 @dataclass(frozen=True)
 class ResolvedApprovalTarget:
     repository_id: str
@@ -696,10 +702,12 @@ class LocalApprovalStore:
         encoded = json.dumps(request, sort_keys=True, separators=(",", ":"))
         with self._connect() as db:
             row = db.execute(
-                "SELECT request_json FROM approvals WHERE request_id=?", (request_id,)
+                "SELECT request_json,state FROM approvals WHERE request_id=?", (request_id,)
             ).fetchone()
         if row is None or row["request_json"] != encoded:
             raise LocalApprovalError("approval revalidation crossed request identity")
+        if row["state"] == "revoked":
+            raise LocalApprovalRevokedError("the local approval was revoked")
         classify = getattr(self.resolver, "supersession_reason", None)
         if classify is not None:
             return classify(request)
